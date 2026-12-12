@@ -3,24 +3,33 @@ import re
 import json
 import sqlite3
 import subprocess
+import requests
 from google import genai
-from youtube_transcript_api import YouTubeTranscriptApi
 
-# 1. ইনপুট নেওয়া এবং ভাঙা লিংক অটো-ক্লিন করা
 TARGET_SCRIPT = os.environ.get("TARGET_SCRIPT", "Never give up on your dreams").strip()
 RAW_URL = os.environ.get("YT_SOURCE", "https://www.youtube.com/@TED/videos").strip()
 YT_SOURCE = re.split(r'[\]\(\s]', RAW_URL)[0]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-print(f"Target Script: {TARGET_SCRIPT}")
-print(f"Cleaned YouTube URL: {YT_SOURCE}")
-
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# 2. SQLite FTS5 ডেটাবেজ
 conn = sqlite3.connect("subtitles.db")
 cur = conn.cursor()
 cur.execute("CREATE VIRTUAL TABLE IF NOT EXISTS subs USING fts5(video_id, start_time, end_time, text)")
+
+# কুকি-মুক্ত পাবলিক মিরর সার্ভার লিস্ট (GitHub IP বাইপাস করার জন্য)
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+    "https://iv.ggtyler.dev"
+]
+
+PIPED_API_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee"
+]
 
 def sec_to_timestamp(sec):
     h = int(sec // 3600)
@@ -28,83 +37,75 @@ def sec_to_timestamp(sec):
     s = sec % 60
     return f"{h:02d}:{m:02d}:{s:06.3f}"
 
-def parse_vtt_time(t):
-    return t.replace(',', '.').strip()
-
-# 3. কুকিজ ছাড়া সাবটাইটেল সংগ্রহ (Method A: yt-dlp + Method B: Transcript API)
-def download_and_index_subs(url):
-    print("Fetching video IDs & subtitles without cookies...")
-    
-    # প্রথমে চ্যানেল/প্লেলিস্ট থেকে ৪০টি ভিডিওর আইডি বের করা (কোনো ফরম্যাট চেক ছাড়াই)
-    id_cmd = [
-        "yt-dlp",
-        "--flat-playlist",
-        "--print", "id",
-        "--playlist-end", "40",
-        url
-    ]
-    res = subprocess.run(id_cmd, capture_output=True, text=True)
-    video_ids = [vid.strip() for vid in res.stdout.splitlines() if len(vid.strip()) == 11]
-    print(f"Found {len(video_ids)} videos.")
-
-    # Method A: YouTubeTranscriptApi দিয়ে সরাসরি সাবটাইটেল ইনডেক্স (সবচেয়ে দ্রুত ও ব্লক-প্রুফ)
-    indexed_count = 0
-    for vid in video_ids:
-        try:
-            transcript = YouTubeTranscriptApi.get_transcript(vid, languages=['en', 'en-US', 'en-GB'])
-            for entry in transcript:
-                start = sec_to_timestamp(entry['start'])
-                end = sec_to_timestamp(entry['start'] + entry['duration'])
-                text = entry['text'].replace('\n', ' ').strip()
+def parse_vtt_content(video_id, content):
+    count = 0
+    blocks = re.split(r'\n\n+', content)
+    for block in blocks:
+        lines = block.strip().splitlines()
+        for idx, line in enumerate(lines):
+            if "-->" in line:
+                times = line.split("-->")
+                start = times[0].replace(',', '.').strip()
+                end = times[1].split()[0].replace(',', '.').strip()
+                text = re.sub(r'<[^>]+>', '', " ".join(lines[idx+1:])).strip()
                 if text:
-                    cur.execute("INSERT INTO subs VALUES (?, ?, ?, ?)", (vid, start, end, text))
-            indexed_count += 1
-        except Exception:
-            continue
+                    cur.execute("INSERT INTO subs VALUES (?, ?, ?, ?)", (video_id, start, end, text))
+                    count += 1
+                break
+    return count
 
-    print(f"Indexed subtitles via Transcript API for {indexed_count} videos.")
+# ১. চ্যানেল থেকে ভিডিও আইডি বের করা
+def get_video_ids(url):
+    cmd = ["yt-dlp", "--flat-playlist", "--print", "id", "--playlist-end", "35", url]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return [vid.strip() for vid in res.stdout.splitlines() if len(vid.strip()) == 11]
 
-    # Method B: যদি Transcript API-তে কম ডেটা আসে, তবে yt-dlp android_vr ক্লায়েন্ট দিয়ে VTT নামানো
-    if indexed_count < 3:
-        print("Running fallback yt-dlp subtitle extractor (android_vr client)...")
-        cmd = [
-            "yt-dlp",
-            "--skip-download",
-            "--ignore-no-formats-error",
-            "--ignore-errors",
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-lang", "en.*",
-            "--sub-format", "vtt",
-            "--playlist-end", "30",
-            "--extractor-args", "youtube:player_client=android_vr,tv",
-            "-o", "subs/%(id)s.%(ext)s",
-            url
-        ]
-        subprocess.run(cmd, check=False)
+# ২. Piped & Invidious Proxy API দিয়ে কুকিজ ছাড়া সাবটাইটেল সংগ্রহ
+def fetch_subtitles_via_proxies(video_ids):
+    indexed_videos = 0
+    for vid in video_ids:
+        got_sub = False
+        
+        # Method 1: Piped API দিয়ে সাবটাইটেল URL নেওয়া
+        for api in PIPED_API_INSTANCES:
+            try:
+                r = requests.get(f"{api}/streams/{vid}", timeout=6)
+                if r.status_code == 200:
+                    data = r.json()
+                    for sub in data.get("subtitles", []):
+                        if sub.get("code", "").startswith("en"):
+                            vtt_res = requests.get(sub["url"], timeout=6)
+                            if vtt_res.status_code == 200 and "-->" in vtt_res.text:
+                                if parse_vtt_content(vid, vtt_res.text) > 0:
+                                    got_sub = True
+                                    break
+                if got_sub:
+                    break
+            except Exception:
+                continue
 
-        if os.path.exists("subs"):
-            for file in os.listdir("subs"):
-                if not file.endswith(".vtt"):
-                    continue
-                video_id = file.split(".")[0]
-                with open(os.path.join("subs", file), "r", encoding="utf-8") as f:
-                    content = f.read()
-                blocks = re.split(r'\n\n+', content)
-                for block in blocks:
-                    lines = block.strip().splitlines()
-                    for idx, line in enumerate(lines):
-                        if "-->" in line:
-                            times = line.split("-->")
-                            start = parse_vtt_time(times[0])
-                            end = parse_vtt_time(times[1].split()[0])
-                            text = re.sub(r'<[^>]+>', '', " ".join(lines[idx+1:])).strip()
-                            if text:
-                                cur.execute("INSERT INTO subs VALUES (?, ?, ?, ?)", (video_id, start, end, text))
+        # Method 2: Invidious Captions API
+        if not got_sub:
+            for inv in INVIDIOUS_INSTANCES:
+                try:
+                    r = requests.get(f"{inv}/api/v1/captions/{vid}?label=English", timeout=6)
+                    if r.status_code == 200 and "-->" in r.text:
+                        if parse_vtt_content(vid, r.text) > 0:
+                            got_sub = True
                             break
-    conn.commit()
+                except Exception:
+                    continue
 
-# 4. ডেটাবেজ থেকে সম্ভাব্য ক্লিপ খোঁজা
+        if got_sub:
+            indexed_videos += 1
+            if indexed_videos >= 15: # ১৫টি ভিডিওর সাবটাইটেল পেলেই যথেষ্ট
+                break
+
+    conn.commit()
+    print(f"Successfully indexed subtitles via Proxy APIs for {indexed_videos} videos.")
+    return indexed_videos
+
+# ৩. ডেটাবেজ থেকে ক্যান্ডিডেট খোঁজা
 def find_candidates(script):
     words = [w for w in re.findall(r'\w+', script) if len(w) > 2]
     candidates = []
@@ -120,7 +121,7 @@ def find_candidates(script):
             })
     return candidates
 
-# 5. Gemini API দিয়ে সেরা ক্লিপ বাছাই
+# ৪. Gemini AI দিয়ে সেরা ক্লিপ বাছাই
 def select_best_clips(script, candidates):
     prompt = f"""
     Target Script: "{script}"
@@ -137,35 +138,35 @@ def select_best_clips(script, candidates):
         model="gemini-2.5-flash",
         contents=prompt
     )
-    raw = response.text.strip()
-    raw = re.sub(r'^```json|```$', '', raw, flags=re.MULTILINE).strip()
+    raw = re.sub(r'^```json|```$', '', response.text.strip(), flags=re.MULTILINE).strip()
     return json.loads(raw)
 
-# 6. কুকিজ ছাড়া মাল্টি-ক্লায়েন্ট ও মিরর সার্ভার দিয়ে ক্লিপ ডাউনলোড
-def download_clip_no_cookies(video_id, section, output_path):
-    # বাইপাস লিস্ট: android_vr -> tv -> web_creator -> Invidious Mirror
-    strategies = [
-        ["--extractor-args", "youtube:player_client=android_vr,tv", f"https://www.youtube.com/watch?v={video_id}"],
-        ["--extractor-args", "youtube:player_client=ios,web_creator", "--js-runtimes", "node", f"https://www.youtube.com/watch?v={video_id}"],
+# ৫. PO Token + Proxy Mirrors দিয়ে কুকিজ ছাড়া ক্লিপ ডাউনলোড
+def download_clip_cookie_free(video_id, section, output_path):
+    targets = [
+        # স্ট্র্যাটেজি ১: PO Token + android_vr/web_creator
+        ["--extractor-args", "youtube:player_client=android_vr,web_creator;pot_server_url=http://127.0.0.1:4416", f"https://www.youtube.com/watch?v={video_id}"],
+        # স্ট্র্যাটেজি ২ ও ৩: Invidious মিরর সার্ভার
         [f"https://inv.nadeko.net/watch?v={video_id}"],
-        [f"https://yewtu.be/watch?v={video_id}"]
+        [f"https://yewtu.be/watch?v={video_id}"],
+        [f"https://iv.ggtyler.dev/watch?v={video_id}"]
     ]
 
-    for idx, strat in enumerate(strategies):
-        print(f"Trying download strategy {idx+1} for {video_id}...")
+    for idx, args in enumerate(targets):
+        print(f"Downloading {video_id} (Method {idx+1})...")
         cmd = [
             "yt-dlp",
             "--download-sections", section,
-            "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
+            "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
             "--force-keyframes-at-cuts",
             "-o", output_path
-        ] + strat
+        ] + args
         subprocess.run(cmd, check=False)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
             return True
     return False
 
-# 7. FFmpeg দিয়ে ফাইনাল রিল রেন্ডার
+# ৬. FFmpeg দিয়ে 9:16 রিল রেন্ডার
 def build_reel(selected_clips):
     os.makedirs("clips", exist_ok=True)
     concat_lines = []
@@ -175,8 +176,7 @@ def build_reel(selected_clips):
         cropped_clip = f"clips/final_{i}.mp4"
         section = f"*{clip['start']}-{clip['end']}"
 
-        success = download_clip_no_cookies(clip['video_id'], section, raw_clip)
-        if success:
+        if download_clip_cookie_free(clip['video_id'], section, raw_clip):
             ffmpeg_crop = [
                 "ffmpeg", "-y", "-i", raw_clip,
                 "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
@@ -187,7 +187,7 @@ def build_reel(selected_clips):
             concat_lines.append(f"file '{cropped_clip}'\n")
 
     if not concat_lines:
-        raise ValueError("All cookie-free strategies failed to download clips.")
+        raise ValueError("Could not download video clips from mirrors or PO token.")
 
     with open("list.txt", "w") as f:
         f.writelines(concat_lines)
@@ -198,10 +198,12 @@ def build_reel(selected_clips):
     ], check=True)
 
 if __name__ == "__main__":
-    download_and_index_subs(YT_SOURCE)
+    vids = get_video_ids(YT_SOURCE)
+    print(f"Found {len(vids)} videos.")
+    fetch_subtitles_via_proxies(vids)
     candidates = find_candidates(TARGET_SCRIPT)
     if not candidates:
-        raise ValueError("No matching dialogue found in subtitles! Try a different channel.")
+        raise ValueError("No matching dialogue found in proxy subtitles! Try another channel like @Goalcast or @Motivation2Study.")
     best_clips = select_best_clips(TARGET_SCRIPT, candidates)
     print("Selected clips:", json.dumps(best_clips, indent=2))
     build_reel(best_clips)
