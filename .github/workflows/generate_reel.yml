@@ -25,19 +25,26 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Setup Node.js (For yt-dlp JS Challenge)
+      - name: Setup Node.js & Deno (For YouTube JS & PO Token)
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Install FFmpeg & Libraries
+      - name: Install FFmpeg, Deno, yt-dlp & PO Token Plugin
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg unzip curl
+          curl -fsSL https://deno.land/install.sh | sh
+          echo "$HOME/.deno/bin" >> $GITHUB_PATH
           pip install -U --pre yt-dlp
-          pip install google-genai youtube-transcript-api
+          pip install google-genai requests bgutil-ytdlp-pot-provider
 
-      - name: Run Reel Generator Script (No Cookies Needed)
+      - name: Start Background PO Token Server
+        run: |
+          nohup bgutil-pot server --port 4416 > pot.log 2>&1 &
+          sleep 3
+
+      - name: Run Reel Generator Script (100% Cookie-Free)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TARGET_SCRIPT: ${{ github.event.inputs.target_script }}
