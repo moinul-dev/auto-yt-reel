@@ -69,38 +69,59 @@ def get_video_ids(url):
 # ২. Piped & Invidious Proxy API দিয়ে কুকিজ ছাড়া সাবটাইটেল সংগ্রহ
 def fetch_subtitles_via_proxies(video_ids):
     indexed_videos = 0
-    for vid in video_ids[:12]:
+    for vid in video_ids[:35]:
         got_sub = False
 
         # Primary fallback: ask yt-dlp to download English captions directly.
         # Public proxy APIs are frequently unavailable or do not expose captions.
-        try:
-            with tempfile.TemporaryDirectory(prefix="yt-subs-") as tmpdir:
-                output_template = str(Path(tmpdir) / "%(id)s.%(ext)s")
-                res = subprocess.run(
-                    [
-                        "yt-dlp",
-                        "--skip-download",
-                        "--write-subs",
-                        "--write-auto-subs",
-                        "--sub-format", "vtt",
-                        "--sub-langs", "en.*,en",
-                        "--extractor-args",
-                        "youtube:player_client=android_vr,web_creator;pot_server_url=http://127.0.0.1:4416",
-                        "-o", output_template,
-                        f"https://www.youtube.com/watch?v={vid}",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                if res.returncode == 0:
-                    for vtt_path in Path(tmpdir).glob("*.vtt"):
-                        if parse_vtt_content(vid, vtt_path.read_text(encoding="utf-8", errors="replace")) > 0:
+        player_clients = ["android_vr,web_creator", "web", "ios"]
+        for player_client in player_clients:
+            if got_sub:
+                break
+            try:
+                with tempfile.TemporaryDirectory(prefix="yt-subs-") as tmpdir:
+                    output_template = str(Path(tmpdir) / "%(id)s.%(ext)s")
+                    res = subprocess.run(
+                        [
+                            "yt-dlp",
+                            "--skip-download",
+                            "--write-subs",
+                            "--write-auto-subs",
+                            "--sub-format", "vtt",
+                            "--sub-langs", "en.*,en",
+                            "--extractor-args",
+                            f"youtube:player_client={player_client};pot_server_url=http://127.0.0.1:4416",
+                            "-o", output_template,
+                            f"https://www.youtube.com/watch?v={vid}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                    )
+                    if res.returncode == 0:
+                        for vtt_path in Path(tmpdir).glob("*.vtt"):
+                            if parse_vtt_content(vid, vtt_path.read_text(encoding="utf-8", errors="replace")) > 0:
+                                got_sub = True
+                                break
+            except Exception:
+                continue
+
+        # Direct timedtext fallback. It works without a proxy for some
+        # public videos and for YouTube-generated English transcripts.
+        if not got_sub:
+            timedtext_urls = [
+                f"https://www.youtube.com/api/timedtext?v={vid}&lang=en&fmt=vtt",
+                f"https://www.youtube.com/api/timedtext?v={vid}&lang=en&kind=asr&fmt=vtt",
+            ]
+            for timedtext_url in timedtext_urls:
+                try:
+                    r = requests.get(timedtext_url, timeout=8)
+                    if r.status_code == 200 and "-->" in r.text:
+                        if parse_vtt_content(vid, r.text) > 0:
                             got_sub = True
                             break
-        except Exception:
-            got_sub = False
+                except Exception:
+                    continue
         
         # Method 1: Piped API দিয়ে সাবটাইটেল URL নেওয়া
         if not got_sub:

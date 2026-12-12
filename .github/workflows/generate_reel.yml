@@ -42,7 +42,16 @@ jobs:
       - name: Start Background PO Token Server
         run: |
           nohup bgutil-pot server --port 4416 > pot.log 2>&1 &
-          sleep 3
+          for i in {1..15}; do
+            if curl -sS http://127.0.0.1:4416/ >/dev/null 2>&1; then
+              echo "PO token server is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PO token server failed to start"
+          cat pot.log
+          exit 1
 
       - name: Run Reel Generator Script (100% Cookie-Free)
         env:
