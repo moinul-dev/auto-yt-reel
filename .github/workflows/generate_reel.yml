@@ -1,0 +1,52 @@
+name: Auto YouTube Reel Generator
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_script:
+        description: 'যে বাক্যটি দিয়ে রিল বানাতে চান (ইংরেজিতে)'
+        required: true
+        default: 'Never give up on your dreams'
+      youtube_url:
+        description: 'সাবটাইটেল নেওয়ার জন্য YouTube Playlist বা Channel URL'
+        required: true
+
+jobs:
+  build-reel:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg & Python Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+
+      - name: Setup YouTube Cookies (Optional)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            echo "$YT_COOKIES" > cookies.txt
+          fi
+
+      - name: Run Reel Generator Script
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TARGET_SCRIPT: ${{ github.event.inputs.target_script }}
+          YT_SOURCE: ${{ github.event.inputs.youtube_url }}
+        run: python main.py
+
+      - name: Upload Final Reel Video
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-reel
+          path: final_reel.mp4
