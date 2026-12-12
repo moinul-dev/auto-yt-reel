@@ -9,9 +9,13 @@ from pathlib import Path
 from google import genai
 
 TARGET_SCRIPT = os.environ.get("TARGET_SCRIPT", "Never give up on your dreams").strip()
-RAW_URL = os.environ.get("YT_SOURCE", "https://www.youtube.com/@TED/videos").strip()
+RAW_URL = os.environ.get("YT_SOURCE", "https://www.youtube.com/@Goalcast/videos").strip()
 YT_SOURCE = re.split(r'[\]\(\s]', RAW_URL)[0]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+FALLBACK_CHANNELS = [
+    "https://www.youtube.com/@Goalcast/videos",
+    "https://www.youtube.com/@Motivation2Study/videos",
+]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -65,7 +69,7 @@ def get_video_ids(url):
 # ২. Piped & Invidious Proxy API দিয়ে কুকিজ ছাড়া সাবটাইটেল সংগ্রহ
 def fetch_subtitles_via_proxies(video_ids):
     indexed_videos = 0
-    for vid in video_ids:
+    for vid in video_ids[:12]:
         got_sub = False
 
         # Primary fallback: ask yt-dlp to download English captions directly.
@@ -88,7 +92,7 @@ def fetch_subtitles_via_proxies(video_ids):
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=20,
                 )
                 if res.returncode == 0:
                     for vtt_path in Path(tmpdir).glob("*.vtt"):
@@ -231,8 +235,19 @@ def build_reel(selected_clips):
     ], check=True)
 
 if __name__ == "__main__":
-    vids = get_video_ids(YT_SOURCE)
-    print(f"Found {len(vids)} videos.")
+    sources = [YT_SOURCE]
+    sources.extend(source for source in FALLBACK_CHANNELS if source != YT_SOURCE)
+
+    vids = []
+    seen = set()
+    for source in sources:
+        source_vids = get_video_ids(source)
+        print(f"Found {len(source_vids)} videos at {source}.")
+        for vid in source_vids:
+            if vid not in seen:
+                seen.add(vid)
+                vids.append(vid)
+
     fetch_subtitles_via_proxies(vids)
     candidates = find_candidates(TARGET_SCRIPT)
     if not candidates:

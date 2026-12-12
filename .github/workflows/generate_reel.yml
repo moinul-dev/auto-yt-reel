@@ -10,7 +10,7 @@ on:
       youtube_url:
         description: 'সাবটাইটেল নেওয়ার জন্য YouTube Playlist বা Channel URL'
         required: true
-        default: 'https://www.youtube.com/@TED/videos'
+        default: 'https://www.youtube.com/@Goalcast/videos'
 
 jobs:
   build-reel:
