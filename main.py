@@ -4,6 +4,8 @@ import json
 import sqlite3
 import subprocess
 import requests
+import tempfile
+from pathlib import Path
 from google import genai
 
 TARGET_SCRIPT = os.environ.get("TARGET_SCRIPT", "Never give up on your dreams").strip()
@@ -65,24 +67,55 @@ def fetch_subtitles_via_proxies(video_ids):
     indexed_videos = 0
     for vid in video_ids:
         got_sub = False
+
+        # Primary fallback: ask yt-dlp to download English captions directly.
+        # Public proxy APIs are frequently unavailable or do not expose captions.
+        try:
+            with tempfile.TemporaryDirectory(prefix="yt-subs-") as tmpdir:
+                output_template = str(Path(tmpdir) / "%(id)s.%(ext)s")
+                res = subprocess.run(
+                    [
+                        "yt-dlp",
+                        "--skip-download",
+                        "--write-subs",
+                        "--write-auto-subs",
+                        "--sub-format", "vtt",
+                        "--sub-langs", "en.*,en",
+                        "--extractor-args",
+                        "youtube:player_client=android_vr,web_creator;pot_server_url=http://127.0.0.1:4416",
+                        "-o", output_template,
+                        f"https://www.youtube.com/watch?v={vid}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if res.returncode == 0:
+                    for vtt_path in Path(tmpdir).glob("*.vtt"):
+                        if parse_vtt_content(vid, vtt_path.read_text(encoding="utf-8", errors="replace")) > 0:
+                            got_sub = True
+                            break
+        except Exception:
+            got_sub = False
         
         # Method 1: Piped API দিয়ে সাবটাইটেল URL নেওয়া
-        for api in PIPED_API_INSTANCES:
-            try:
-                r = requests.get(f"{api}/streams/{vid}", timeout=6)
-                if r.status_code == 200:
-                    data = r.json()
-                    for sub in data.get("subtitles", []):
-                        if sub.get("code", "").startswith("en"):
-                            vtt_res = requests.get(sub["url"], timeout=6)
-                            if vtt_res.status_code == 200 and "-->" in vtt_res.text:
-                                if parse_vtt_content(vid, vtt_res.text) > 0:
-                                    got_sub = True
-                                    break
-                if got_sub:
-                    break
-            except Exception:
-                continue
+        if not got_sub:
+            for api in PIPED_API_INSTANCES:
+                try:
+                    r = requests.get(f"{api}/streams/{vid}", timeout=6)
+                    if r.status_code == 200:
+                        data = r.json()
+                        for sub in data.get("subtitles", []):
+                            if sub.get("code", "").startswith("en"):
+                                vtt_res = requests.get(sub["url"], timeout=6)
+                                if vtt_res.status_code == 200 and "-->" in vtt_res.text:
+                                    if parse_vtt_content(vid, vtt_res.text) > 0:
+                                        got_sub = True
+                                        break
+                    if got_sub:
+                        break
+                except Exception:
+                    continue
 
         # Method 2: Invidious Captions API
         if not got_sub:
