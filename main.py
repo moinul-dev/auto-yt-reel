@@ -5,14 +5,12 @@ import sqlite3
 import subprocess
 from google import genai
 
-# 1. Environment Variables থেকে ইনপুট নেওয়া
 TARGET_SCRIPT = os.environ.get("TARGET_SCRIPT", "Never give up on your dreams")
 YT_SOURCE = os.environ.get("YT_SOURCE", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# 2. SQLite FTS5 ডেটাবেজ তৈরি
 conn = sqlite3.connect("subtitles.db")
 cur = conn.cursor()
 cur.execute("CREATE VIRTUAL TABLE IF NOT EXISTS subs USING fts5(video_id, start_time, end_time, text)")
@@ -25,10 +23,14 @@ def download_and_index_subs(url):
     cmd = [
         "yt-dlp",
         "--skip-download",
+        "--ignore-no-formats-error",
+        "--ignore-errors",
+        "--write-subs",
         "--write-auto-subs",
-        "--sub-lang", "en",
+        "--sub-lang", "en.*",
         "--sub-format", "vtt",
-        "--playlist-end", "15", # শুরুতে ১৫টি ভিডিওর সাবটাইটেল নেবে
+        "--playlist-end", "40",
+        "--js-runtimes", "node",
         "-o", "subs/%(id)s.%(ext)s",
         url
     ]
@@ -39,9 +41,10 @@ def download_and_index_subs(url):
     if not os.path.exists("subs"):
         return
 
-    for file in os.listdir("subs"):
-        if not file.endswith(".vtt"):
-            continue
+    vtt_files = [f for f in os.listdir("subs") if f.endswith(".vtt")]
+    print(f"Total subtitle files downloaded: {len(vtt_files)}")
+
+    for file in vtt_files:
         video_id = file.split(".")[0]
         with open(os.path.join("subs", file), "r", encoding="utf-8") as f:
             content = f.read()
@@ -49,16 +52,17 @@ def download_and_index_subs(url):
         blocks = re.split(r'\n\n+', content)
         for block in blocks:
             lines = block.strip().splitlines()
-            if len(lines) >= 2 and "-->" in lines[0]:
-                times = lines[0].split("-->")
-                start = parse_vtt_time(times[0])
-                end = parse_vtt_time(times[1].split()[0])
-                text = re.sub(r'<[^>]+>', '', " ".join(lines[1:])).strip()
-                if text:
-                    cur.execute("INSERT INTO subs VALUES (?, ?, ?, ?)", (video_id, start, end, text))
+            for idx, line in enumerate(lines):
+                if "-->" in line:
+                    times = line.split("-->")
+                    start = parse_vtt_time(times[0])
+                    end = parse_vtt_time(times[1].split()[0])
+                    text = re.sub(r'<[^>]+>', '', " ".join(lines[idx+1:])).strip()
+                    if text:
+                        cur.execute("INSERT INTO subs VALUES (?, ?, ?, ?)", (video_id, start, end, text))
+                    break
     conn.commit()
 
-# 3. ডেটাবেজ থেকে সম্ভাব্য ক্লিপ খোঁজা
 def find_candidates(script):
     words = [w for w in re.findall(r'\w+', script) if len(w) > 2]
     candidates = []
@@ -74,14 +78,14 @@ def find_candidates(script):
             })
     return candidates
 
-# 4. Gemini API দিয়ে সেরা ক্লিপ বাছাই (Re-rank & Fault Fix)
 def select_best_clips(script, candidates):
     prompt = f"""
     Target Script: "{script}"
-    Candidate Subtitle Clips (JSON): {json.dumps(candidates[:40])}
+    Candidate Subtitle Clips (JSON): {json.dumps(candidates[:50])}
 
     Select the best sequence of clips to match the Target Script words/phrases in exact order.
-    Fix any overlapping or broken timestamps. Return ONLY a valid JSON array in this format:
+    Keep each clip short (1.5 to 3 seconds) around the target word.
+    Return ONLY a valid JSON array in this format:
     [
       {{"video_id": "...", "start": "00:01:10.00", "end": "00:01:12.50"}}
     ]
@@ -94,7 +98,6 @@ def select_best_clips(script, candidates):
     raw = re.sub(r'^```json|```$', '', raw, flags=re.MULTILINE).strip()
     return json.loads(raw)
 
-# 5. নির্দিষ্ট ক্লিপ ডাউনলোড ও FFmpeg দিয়ে রিল রেন্ডার
 def build_reel(selected_clips):
     os.makedirs("clips", exist_ok=True)
     concat_lines = []
@@ -108,8 +111,9 @@ def build_reel(selected_clips):
         dl_cmd = [
             "yt-dlp",
             "--download-sections", section,
-            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]",
+            "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
             "--force-keyframes-at-cuts",
+            "--js-runtimes", "node",
             "-o", raw_clip,
             yt_url
         ]
@@ -118,7 +122,6 @@ def build_reel(selected_clips):
         subprocess.run(dl_cmd, check=False)
 
         if os.path.exists(raw_clip):
-            # 9:16 Vertical Reel ফরম্যাটে ক্রপ
             ffmpeg_crop = [
                 "ffmpeg", "-y", "-i", raw_clip,
                 "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
@@ -127,6 +130,9 @@ def build_reel(selected_clips):
             ]
             subprocess.run(ffmpeg_crop, check=True)
             concat_lines.append(f"file '{cropped_clip}'\n")
+
+    if not concat_lines:
+        raise ValueError("Clips could not be downloaded from YouTube (add YT_COOKIES secret).")
 
     with open("list.txt", "w") as f:
         f.writelines(concat_lines)
@@ -140,7 +146,7 @@ if __name__ == "__main__":
     download_and_index_subs(YT_SOURCE)
     candidates = find_candidates(TARGET_SCRIPT)
     if not candidates:
-        raise ValueError("No matching dialogue found in subtitles!")
+        raise ValueError("No matching dialogue found in subtitles! Try a different channel or add YT_COOKIES.")
     best_clips = select_best_clips(TARGET_SCRIPT, candidates)
     build_reel(best_clips)
     print("Reel successfully generated: final_reel.mp4")
