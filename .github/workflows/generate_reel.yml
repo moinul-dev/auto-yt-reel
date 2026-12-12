@@ -24,13 +24,19 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install FFmpeg & Python Dependencies
+      - name: Setup Node.js (Required for yt-dlp YouTube JS Challenge)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install FFmpeg & Latest yt-dlp
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install -r requirements.txt
+          pip install -U --pre yt-dlp
+          pip install google-genai
 
-      - name: Setup YouTube Cookies (Optional)
+      - name: Setup YouTube Cookies
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
